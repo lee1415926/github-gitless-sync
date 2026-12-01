@@ -528,6 +528,23 @@ export default class SyncManager {
             const resolution = conflictResolutions.find(
               (c: ConflictResolution) => c.filePath === action.filePath,
             );
+            // PATCH ("File does not exist"): the file may have been
+            // deleted from disk without the events listener noticing,
+            // leaving a stale metadata entry. Reading it would throw
+            // "File does not exist" and abort the whole sync, so drop
+            // the stale entry and skip this upload. The next sync
+            // re-evaluates the file from the remote manifest.
+            if (
+              !resolution &&
+              !(await this.vault.adapter.exists(normalizedPath))
+            ) {
+              await this.logger.warn("Skipping upload, local file is gone", {
+                filePath: action.filePath,
+              });
+              delete this.metadataStore.data.files[action.filePath];
+              await this.metadataStore.save();
+              break;
+            }
             // If the file was conflicting we need to read the content from the
             // conflict resolution instead of reading it from file since at this point
             // we still have not updated the local file.
@@ -543,7 +560,18 @@ export default class SyncManager {
             break;
           }
           case "delete_remote": {
-            newTreeFiles[action.filePath].sha = null;
+            // PATCH (delete_remote crash): the file may already be gone
+            // from the remote tree (deleted by another device or an
+            // external push while the manifest still lists it). Deleting a
+            // file that is already gone is a no-op, not a crash.
+            if (newTreeFiles[action.filePath]) {
+              newTreeFiles[action.filePath].sha = null;
+            } else {
+              await this.logger.warn(
+                "Skipping delete_remote, file not in remote tree",
+                { filePath: action.filePath },
+              );
+            }
             break;
           }
           case "download":
@@ -559,8 +587,20 @@ export default class SyncManager {
       ...actions
         .filter((action) => action.type === "download")
         .map(async (action: SyncAction) => {
+          const treeFile = files[action.filePath];
+          // PATCH (download crash): the manifest can list a file that is
+          // no longer in the remote tree (stale entry). Downloading it
+          // would crash on the missing tree entry, so skip it instead;
+          // the next sync re-evaluates the file.
+          if (!treeFile) {
+            await this.logger.warn(
+              "Skipping download, file not in remote tree",
+              { filePath: action.filePath },
+            );
+            return;
+          }
           await this.downloadFile(
-            files[action.filePath],
+            treeFile,
             remoteMetadata.files[action.filePath].lastModified,
           );
         }),
@@ -599,6 +639,15 @@ export default class SyncManager {
         const remoteFile = filesMetadata[filePath];
         const localFile = this.metadataStore.data.files[filePath];
         if (remoteFile.deleted && localFile.deleted) {
+          return null;
+        }
+        // PATCH (getBlob 422): the remote manifest can hold a null SHA
+        // for a file that was created empty and never got its SHA
+        // recorded. Fetching a blob with a null SHA makes GitHub answer
+        // 422 and aborts the whole sync. Skip the conflict check for
+        // such files and let the normal sync actions decide by comparing
+        // the actual local SHA.
+        if (!remoteFile.sha) {
           return null;
         }
         const actualLocalSHA = await this.calculateSHA(filePath);
@@ -851,7 +900,16 @@ export default class SyncManager {
     // correctly create it.
     await Promise.all(
       Object.keys(treeFiles)
-        .filter((filePath: string) => treeFiles[filePath].content)
+        // PATCH (empty-file SHA): an empty file's content is "" which is
+        // falsy, so the old filter skipped it and its SHA was never
+        // recorded. That left the file dirty forever (re-uploaded on every
+        // sync) and left null SHAs in the manifest, which later crash
+        // getBlob with a 422. Only skip entries with no content at all.
+        .filter(
+          (filePath: string) =>
+            treeFiles[filePath].content !== undefined &&
+            treeFiles[filePath].content !== null,
+        )
         .map(async (filePath: string) => {
           // I don't fully trust file extensions as they're not completely reliable
           // to determine the file type, though I feel it's ok to compromise and rely
